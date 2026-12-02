@@ -8,24 +8,17 @@ import rotaFixture from "../fixtures/rota-export.json";
 
 const MOCK_CURRENT_DATE = "2024-01-01T10:30:53.697Z";
 const MOCK_ROTA_DAY = "2024-01-01";
-const SMS_MESSAGE_SID = "SM7068ddb127c539915189_test";
+const MESSAGE_ID = "<alert-123@alltrac.co.uk>";
+const BOUNDARY = "xYzZY";
 
-// Datastore keys touched during each test run.
 const datastoreKeysToClean = [
-	datastore.key(["IncomingRequest", SMS_MESSAGE_SID]),
+	datastore.key(["IncomingRequest", MESSAGE_ID]),
 	datastore.key(["ThreeRingsCache", `rota-${MOCK_ROTA_DAY}`]),
 	datastore.key(["ThreeRingsCache", "volunteer-180262"]),
 	datastore.key(["ThreeRingsCache", "volunteer-108235"]),
 ];
 
-const MOCK_TWILIO_SIGNATURE = "test-twilio-signature";
-
-// Variables prefixed with "mock" are hoisted by ts-jest alongside jest.mock() factories.
 const mockMessagesCreate = jest.fn().mockResolvedValue({ sid: "SM_mock" });
-const mockValidateRequest = jest.fn().mockReturnValue(true);
-const mockGetExpectedTwilioSignature = jest
-	.fn()
-	.mockReturnValue("expected-signature");
 
 jest.mock("twilio", () => {
 	const twilioFn = Object.assign(
@@ -35,8 +28,10 @@ jest.mock("twilio", () => {
 			},
 		})),
 		{
-			validateRequest: mockValidateRequest,
-			getExpectedTwilioSignature: mockGetExpectedTwilioSignature,
+			validateRequest: jest.fn().mockReturnValue(true),
+			getExpectedTwilioSignature: jest
+				.fn()
+				.mockReturnValue("expected-signature"),
 		},
 	);
 	return {
@@ -45,14 +40,19 @@ jest.mock("twilio", () => {
 	};
 });
 
-function postTwilioWebhook(
-	body: Record<string, string>,
-	signature = MOCK_TWILIO_SIGNATURE,
-) {
+function buildMultipart(fields: Record<string, string>): Buffer {
+	const parts = Object.entries(fields).map(
+		([name, value]) =>
+			`--${BOUNDARY}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`,
+	);
+	return Buffer.from(`${parts.join("")}--${BOUNDARY}--\r\n`);
+}
+
+function postSendGridWebhook(fields: Record<string, string>) {
 	return supertest(getTestServer("receiveMessage"))
 		.post("/")
-		.set("X-Twilio-Signature", signature)
-		.send(body);
+		.set("Content-Type", `multipart/form-data; boundary=${BOUNDARY}`)
+		.send(buildMultipart(fields));
 }
 
 jest.mock("../../src/utility", () => {
@@ -72,12 +72,15 @@ jest.mock("../../src/utility", () => {
 });
 
 describe("receiveMessage", () => {
+	const originalAllowNonAlltrac = process.env.ALLOW_NON_ALLTRAC_SENDERS;
+
 	beforeAll(() => {
 		require("../../src/functions/receiveMessage");
 	});
 
 	beforeEach(async () => {
-		const ancestor = datastore.key(["IncomingRequest", SMS_MESSAGE_SID]);
+		delete process.env.ALLOW_NON_ALLTRAC_SENDERS;
+		const ancestor = datastore.key(["IncomingRequest", MESSAGE_ID]);
 		const [outgoing] = await datastore.runQuery(
 			datastore.createQuery("OutgoingMessage").hasAncestor(ancestor),
 		);
@@ -91,10 +94,11 @@ describe("receiveMessage", () => {
 	afterEach(() => {
 		nock.cleanAll();
 		mockMessagesCreate.mockClear();
-		mockValidateRequest.mockClear();
-		mockValidateRequest.mockReturnValue(true);
-		mockGetExpectedTwilioSignature.mockClear();
-		mockGetExpectedTwilioSignature.mockReturnValue("expected-signature");
+		if (originalAllowNonAlltrac === undefined) {
+			delete process.env.ALLOW_NON_ALLTRAC_SENDERS;
+			return;
+		}
+		process.env.ALLOW_NON_ALLTRAC_SENDERS = originalAllowNonAlltrac;
 	});
 
 	it("returns 204 when Three Rings rota export succeeds", async () => {
@@ -111,46 +115,30 @@ describe("receiveMessage", () => {
 			.get("/directory/108235?format=json")
 			.reply(200, dutyTrusteeDirectoryFixture);
 
-		const INCOMING_BODY =
-			"Event Alert: Bike Over at 01/01/2024 10:32:30 for Device KS72RRV West/Swansea Tracer -276129403. Τo confirm theft call 0800 0496679";
-		const INCOMING_FROM = "+447896843243";
+		const INCOMING_SUBJECT =
+			"New Movement for Device KV25DZO NW Tracer - 276125737";
+		const INCOMING_FROM = "TracAlert <noreply@alltrac.co.uk>";
 
-		await postTwilioWebhook({
-			ToCountry: "GB",
-			ToState: "",
-			SmsMessageSid: SMS_MESSAGE_SID,
-			NumMedia: "0",
-			ToCity: "",
-			FromZip: "",
-			SmsSid: SMS_MESSAGE_SID,
-			FromState: "",
-			SmsStatus: "received",
-			FromCity: "",
-			Body: INCOMING_BODY,
-			FromCountry: "GB",
-			To: "+447700900999",
-			ToZip: "",
-			NumSegments: "2",
-			MessageSid: "SM_MOCK",
-			AccountSid: "AC_MOCK",
-			From: INCOMING_FROM,
-			ApiVersion: "2010-04-01",
+		await postSendGridWebhook({
+			from: INCOMING_FROM,
+			subject: INCOMING_SUBJECT,
+			headers: `Message-ID: ${MESSAGE_ID}\nSubject: ${INCOMING_SUBJECT}`,
+			text: "A new Event has been created",
 		}).expect(204);
 
 		expect(mockMessagesCreate).toHaveBeenCalledTimes(1);
 		expect(mockMessagesCreate).toHaveBeenCalledWith({
-			body: INCOMING_BODY,
+			body: INCOMING_SUBJECT,
 			from: "BBWales",
-			to: "+447700900989", // duty trustee only (ENABLE_CONTROLLER_ALERTS unset)
+			to: "+447700900989",
 		});
 
-		// Verify the incoming request was logged to Datastore.
 		const [incomingRequest] = await datastore.get(
-			datastore.key(["IncomingRequest", SMS_MESSAGE_SID]),
+			datastore.key(["IncomingRequest", MESSAGE_ID]),
 		);
 		expect(incomingRequest).toMatchObject({
-			smsMessageSid: SMS_MESSAGE_SID,
-			body: INCOMING_BODY,
+			messageId: MESSAGE_ID,
+			body: INCOMING_SUBJECT,
 			from: INCOMING_FROM,
 		});
 		expect(incomingRequest.expiresAt).toEqual(
@@ -160,14 +148,13 @@ describe("receiveMessage", () => {
 		const [outgoingMessages] = await datastore.runQuery(
 			datastore
 				.createQuery("OutgoingMessage")
-				.hasAncestor(datastore.key(["IncomingRequest", SMS_MESSAGE_SID])),
+				.hasAncestor(datastore.key(["IncomingRequest", MESSAGE_ID])),
 		);
 		expect(outgoingMessages).toHaveLength(1);
 		expect(outgoingMessages[0]?.expiresAt).toEqual(
 			new Date("2024-01-29T10:30:53.697Z"),
 		);
 
-		// Verify Three Rings responses were cached with a 24h TTL.
 		const [rotaCache] = await datastore.get(
 			datastore.key(["ThreeRingsCache", `rota-${MOCK_ROTA_DAY}`]),
 		);
@@ -191,23 +178,17 @@ describe("receiveMessage", () => {
 		);
 	});
 
-	it("returns 403 when the Twilio webhook signature is invalid", async () => {
-		mockValidateRequest.mockReturnValue(false);
-
-		await postTwilioWebhook(
-			{
-				SmsMessageSid: SMS_MESSAGE_SID,
-				Body: "Event Alert",
-				From: "+447896843243",
-			},
-			"invalid-signature",
-		).expect(403);
+	it("ignores non-Alltrac senders", async () => {
+		await postSendGridWebhook({
+			from: "Ethan <e.fflynn-harding@bloodbikes.wales>",
+			subject: "New Movement for Device KV25DZO NW Tracer - 276125737",
+			headers: `Message-ID: ${MESSAGE_ID}`,
+		}).expect(204);
 
 		expect(mockMessagesCreate).not.toHaveBeenCalled();
 	});
 
 	it("uses cached Three Rings data on a repeat request", async () => {
-		// Pre-populate the cache so no HTTP calls to Three Rings are needed.
 		await datastore.save([
 			{
 				key: datastore.key(["ThreeRingsCache", `rota-${MOCK_ROTA_DAY}`]),
@@ -253,32 +234,16 @@ describe("receiveMessage", () => {
 			},
 		]);
 
-		const INCOMING_BODY = "Event Alert: repeat request";
-		const INCOMING_FROM = "+447896843243";
+		const INCOMING_SUBJECT =
+			"New Low Vehicle Battery for Device LF73BBR East Tracer - 276129378";
+		const INCOMING_FROM = "TracAlert <noreply@alltrac.co.uk>";
 
-		await postTwilioWebhook({
-			ToCountry: "GB",
-			ToState: "",
-			SmsMessageSid: SMS_MESSAGE_SID,
-			NumMedia: "0",
-			ToCity: "",
-			FromZip: "",
-			SmsSid: SMS_MESSAGE_SID,
-			FromState: "",
-			SmsStatus: "received",
-			FromCity: "",
-			Body: INCOMING_BODY,
-			FromCountry: "GB",
-			To: "+447700900999",
-			ToZip: "",
-			NumSegments: "2",
-			MessageSid: "SM_MOCK",
-			AccountSid: "AC_MOCK",
-			From: INCOMING_FROM,
-			ApiVersion: "2010-04-01",
+		await postSendGridWebhook({
+			from: INCOMING_FROM,
+			subject: INCOMING_SUBJECT,
+			headers: `Message-ID: ${MESSAGE_ID}\nSubject: ${INCOMING_SUBJECT}`,
 		}).expect(204);
 
-		// Three Rings API should not have been called.
 		expect(nock.pendingMocks()).toHaveLength(0);
 		expect(mockMessagesCreate).toHaveBeenCalledTimes(1);
 	});
@@ -334,26 +299,10 @@ describe("receiveMessage", () => {
 			.query({ start_date: MOCK_ROTA_DAY, end_date: MOCK_ROTA_DAY })
 			.reply(200, rotaFixture);
 
-		await postTwilioWebhook({
-			ToCountry: "GB",
-			ToState: "",
-			SmsMessageSid: SMS_MESSAGE_SID,
-			NumMedia: "0",
-			ToCity: "",
-			FromZip: "",
-			SmsSid: SMS_MESSAGE_SID,
-			FromState: "",
-			SmsStatus: "received",
-			FromCity: "",
-			Body: "Event Alert: expired cache",
-			FromCountry: "GB",
-			To: "+447700900999",
-			ToZip: "",
-			NumSegments: "2",
-			MessageSid: "SM_MOCK",
-			AccountSid: "AC_MOCK",
-			From: "+447896843243",
-			ApiVersion: "2010-04-01",
+		await postSendGridWebhook({
+			from: "TracAlert <noreply@alltrac.co.uk>",
+			subject: "New Movement for Device KV25DZO NW Tracer - 276125737",
+			headers: `Message-ID: ${MESSAGE_ID}`,
 		}).expect(204);
 
 		expect(nock.pendingMocks()).toHaveLength(0);
