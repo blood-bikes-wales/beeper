@@ -60,4 +60,8 @@ export default class Config {
 	static getEnableControllerAlerts(): boolean {
 		return optionalEnv("ENABLE_CONTROLLER_ALERTS") === "true";
 	}
+
+	static getAllowNonAlltracSenders(): boolean {
+		return optionalEnv("ALLOW_NON_ALLTRAC_SENDERS") === "true";
+	}
 }
