@@ -20,10 +20,7 @@ export function parseMultipartFields(
 }
 
 export function isAlltracSender(from: string | undefined): boolean {
-	if (!from) {
-		return false;
-	}
-	return ALLTRAC_FROM_PATTERN.test(from);
+	return !!from && ALLTRAC_FROM_PATTERN.test(from);
 }
 
 export function extractMessageId(
